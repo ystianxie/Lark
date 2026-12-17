@@ -1,12 +1,138 @@
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { actions, createNotification, createPluginNotifier, notify } from "./utils/notify";
+import { actions, createNotification, createPluginNotifier } from "./utils/notify";
 import { mountPluginControl } from "./pluginControls";
 
 const runtimes = new Map();
+const actionWorkers = new Map();
+const actionWorkerStarts = new Map();
+const actionWorkerGenerations = new Map();
+const PLUGIN_EXECUTION_TIMEOUT_MS = 35_000;
+const RPC_PATHS = new Set([
+  "api.openUrl", "api.openFile", "api.readClipboard", "api.writeClipboard", "api.runPython",
+  "api.getConfig", "api.setConfig", "ui.close", "ui.notify.success", "ui.notify.info",
+  "ui.notify.warning", "ui.notify.error",
+]);
+
+function rejectWorkerRequests(entry, error) {
+  entry.readyReject?.(error);
+  entry.readyReject = null;
+  for (const pending of entry.requests.values()) pending.reject(error);
+  entry.requests.clear();
+}
+
+function stopActionWorker(pluginId, error = new Error(`插件 ${pluginId} 已停止`)) {
+  const entry = actionWorkers.get(pluginId);
+  if (!entry) return;
+  actionWorkers.delete(pluginId);
+  entry.worker.terminate();
+  rejectWorkerRequests(entry, error);
+}
+
+function contextMethod(context, path) {
+  if (!RPC_PATHS.has(path)) throw new Error(`插件请求了不允许的宿主能力：${path}`);
+  return path.split(".").reduce((value, key) => value?.[key], context);
+}
+
+async function createActionWorker(manifest, state, generation) {
+  if (manifest.entry?.type !== "js" || !manifest.entry.path) {
+    throw new Error(`插件 ${manifest.id} 没有 JS entry`);
+  }
+  const root = manifest.__root || "";
+  const path = manifest.entry.path.startsWith("./")
+    ? `${root}/${manifest.entry.path.slice(2)}`
+    : (manifest.entry.path.includes(":") ? manifest.entry.path : `${root}/${manifest.entry.path}`);
+  const source = await fetch(convertFileSrc(path)).then(response => {
+    if (!response.ok) throw new Error(`插件入口加载失败: ${response.status}`);
+    return response.text();
+  });
+  if ((actionWorkerGenerations.get(manifest.id) || 0) !== generation) {
+    throw new Error(`插件 ${manifest.id} 已刷新，已取消旧运行时`);
+  }
+  const worker = new Worker(new URL("./pluginWorker.js", import.meta.url), {type: "module"});
+  const entry = {worker, context: createPluginContext(manifest, state), requests: new Map(), nextRequestId: 0};
+  entry.ready = new Promise((resolve, reject) => {
+    entry.readyResolve = resolve;
+    entry.readyReject = reject;
+  });
+  worker.onmessage = async ({data}) => {
+    if (data.type === "ready") {
+      entry.readyResolve();
+      entry.readyReject = null;
+      return;
+    }
+    if (data.type === "rpc") {
+      try {
+        const method = contextMethod(entry.context, data.path);
+        if (typeof method !== "function") throw new Error(`插件未声明宿主能力：${data.path}`);
+        const value = await method(...data.args);
+        worker.postMessage({type: "rpc-result", callId: data.callId, value});
+      } catch (error) {
+        worker.postMessage({type: "rpc-result", callId: data.callId, error: String(error)});
+      }
+      return;
+    }
+    if (data.type === "error" && data.requestId === undefined) {
+      stopActionWorker(manifest.id, new Error(data.error));
+      return;
+    }
+    const pending = entry.requests.get(data.requestId);
+    if (!pending) return;
+    entry.requests.delete(data.requestId);
+    if (data.type === "error") pending.reject(new Error(data.error));
+    else pending.resolve(data.value);
+  };
+  worker.onerror = event => {
+    stopActionWorker(manifest.id, new Error(event.message || `插件 ${manifest.id} Worker 异常`));
+  };
+  actionWorkers.set(manifest.id, entry);
+  worker.postMessage({type: "init", source, manifest: {
+    id: manifest.id, permissions: Array.isArray(manifest.permissions) ? manifest.permissions : [],
+  }, state: {
+    text: state.text || "", file: state.file || null, selection: state.selection || null, theme: state.theme || {},
+  }});
+  await entry.ready;
+  return entry;
+}
+
+async function actionWorker(manifest, state) {
+  const existing = actionWorkers.get(manifest.id);
+  if (existing) {
+    existing.context = createPluginContext(manifest, state);
+    await existing.ready;
+    return existing;
+  }
+  const starting = actionWorkerStarts.get(manifest.id);
+  if (starting) return starting;
+  const generation = actionWorkerGenerations.get(manifest.id) || 0;
+  const start = createActionWorker(manifest, state, generation);
+  actionWorkerStarts.set(manifest.id, start);
+  try {
+    return await start;
+  } finally {
+    if (actionWorkerStarts.get(manifest.id) === start) actionWorkerStarts.delete(manifest.id);
+  }
+}
+
+async function executeInActionWorker(manifest, workflow, state, payload) {
+  const entry = await actionWorker(manifest, state);
+  entry.context = createPluginContext(manifest, state);
+  const requestId = ++entry.nextRequestId;
+  return new Promise((resolve, reject) => {
+    entry.requests.set(requestId, {resolve, reject});
+    entry.worker.postMessage({
+      type: "execute", requestId, handler: workflow.handler || workflow.action || workflow.id,
+      payload: {text: payload.text || "", file: payload.file || null,
+        allowResultNotification: payload.allowResultNotification === true},
+    });
+  });
+}
 
 // 向导更新插件文件后，仅卸载该插件的旧运行时；下次执行时会从磁盘重新加载。
 export async function invalidatePluginRuntime(pluginId) {
   const runtime = runtimes.get(pluginId);
+  actionWorkerGenerations.set(pluginId, (actionWorkerGenerations.get(pluginId) || 0) + 1);
+  actionWorkerStarts.delete(pluginId);
+  stopActionWorker(pluginId);
   try {
     await runtime?.unmount?.();
   } catch (error) {
@@ -17,7 +143,7 @@ export async function invalidatePluginRuntime(pluginId) {
 }
 
 export async function invalidateAllPluginRuntimes() {
-  for (const pluginId of [...runtimes.keys()]) {
+  for (const pluginId of new Set([...runtimes.keys(), ...actionWorkers.keys(), ...actionWorkerStarts.keys()])) {
     await invalidatePluginRuntime(pluginId);
   }
 }
@@ -113,9 +239,20 @@ export async function loadPluginRuntime(manifest, state = {}) {
 
 export async function executePluginWorkflow(manifest, workflow, state = {}, payload = {}) {
   const pluginNotify = createPluginNotifier(manifest);
-  const runtime = await loadPluginRuntime(manifest, state);
-  if (typeof runtime?.execute !== "function") throw new Error(`插件 ${manifest.id} 未提供 execute()`);
-  const value = await runtime.execute(workflow.handler || workflow.action || workflow.id, payload);
+  let timeout;
+  const timedOut = new Promise((_, reject) => {
+    timeout = setTimeout(() => {
+      const error = new Error(`插件 ${manifest.id} 执行超过 ${PLUGIN_EXECUTION_TIMEOUT_MS / 1000} 秒，已终止`);
+      stopActionWorker(manifest.id, error);
+      reject(error);
+    }, PLUGIN_EXECUTION_TIMEOUT_MS);
+  });
+  let value;
+  try {
+    value = await Promise.race([executeInActionWorker(manifest, workflow, state, payload), timedOut]);
+  } finally {
+    clearTimeout(timeout);
+  }
   if (!value || typeof value !== "object" || Array.isArray(value) || !Object.hasOwn(value, "notification")) {
     return value;
   }

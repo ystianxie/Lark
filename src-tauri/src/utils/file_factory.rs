@@ -73,8 +73,11 @@ pub fn get_clipboard_files() -> Vec<(String, String)> {
         if file_path.is_dir() {
             files_data.push((file.clone(), "folder".to_string()));
         } else {
-            let file_extension = file_path.extension().unwrap().to_string_lossy().to_string();
-            files_data.push((file.clone(), file_extension.clone()));
+            let file_extension = file_path
+                .extension()
+                .map(|extension| extension.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            files_data.push((file, file_extension));
         }
     }
     files_data

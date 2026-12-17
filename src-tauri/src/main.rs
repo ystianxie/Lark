@@ -629,15 +629,12 @@ async fn search_keyword(
     component_name: String,
     input_value: String,
     offset: i32,
-    params: HashMap<String, String>,
 ) -> Result<Vec<SearchResult>, String>
 // where
 //     T: From<HashMap<String, String>> + From<FileIndex>,
 {
-    println!(
-        "执行搜索 {:?} 关键词 {:?} 参数 {:?}",
-        component_name, input_value, params
-    );
+    let search_started = std::time::Instant::now();
+    let search_kind = if component_name == "文件搜索" { "file" } else if component_name.is_empty() { "app" } else { "other" };
     let results = tauri::async_runtime::spawn_blocking(move || {
         if component_name.is_empty() {
             return api::explorer::search_app_index(&input_value, offset)
@@ -647,13 +644,16 @@ async fn search_keyword(
         }
         if component_name == "文件搜索" {
             let result = api::explorer::search_file_index(&input_value, offset);
-            println!("文件搜索结果 {:?}", result.len());
             return result.into_iter().map(SearchResult::File).collect();
         }
         Vec::new()
     })
     .await
     .map_err(|error| error.to_string())?;
+    let elapsed = search_started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(20) {
+        eprintln!("[IndexDiag] slow_search kind={} elapsed_ms={} result_count={}", search_kind, elapsed.as_millis(), results.len());
+    }
     Ok(results)
 }
 

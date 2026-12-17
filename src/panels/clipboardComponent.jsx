@@ -6,7 +6,7 @@ import InfiniteScroll from 'react-infinite-scroll-component';
 import {getMaterialFileIcon, getMaterialFolderIcon} from "file-extension-icon-js";
 import baseComponent from "../baseComponent.jsx";
 import {getCurrentWindow} from "@tauri-apps/api/window";
-import {modifyWindowSize} from "../template.jsx";
+import {modifyWindowSize} from "../appServices.jsx";
 
 const Wrapper = createGlobalStyle`
     a{
@@ -305,6 +305,14 @@ const Wrapper = createGlobalStyle`
     }
 `
 
+function parseClipboardJson(value) {
+    try {
+        return JSON.parse(value);
+    } catch {
+        return null;
+    }
+}
+
 const ClipboardComponent = ({onKeyDown, onClose}) => {
     const [initLoading, setInitLoading] = useState(true);
     const [loading, setLoading] = useState(false);
@@ -319,6 +327,7 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
     const dataRef = useRef(data);
     const listRef = useRef(list);
     const [shortcutViewport, setShortcutViewport] = useState({firstIndex: 0, offset: 0});
+    const [clipboardError, setClipboardError] = useState('');
     dataRef.current = data;
     listRef.current = list;
 
@@ -342,13 +351,16 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
         // 初始化剪贴板内容
         invoke("get_history_part", {limit: 30, offset: 0})
             .then((res) => {
-                console.log('初始化剪贴板内容', res)
                 setInitLoading(false);
                 setData(res);
                 setList(res);
                 setOffset(30)
                 let frame = document.getElementById("subPageFrame")
-                setFrameHeight(frame.clientHeight)
+                setFrameHeight(frame?.clientHeight || 0)
+            })
+            .catch((error) => {
+                setInitLoading(false);
+                setClipboardError(`读取剪贴板历史失败：${error}`);
             });
 
     }, []);
@@ -357,35 +369,36 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
         // 确认剪贴板内容
         const item = dataRef.current?.[itemIndex];
         if (item && !item.loading) {
-            selectClipboardItem(itemIndex);
-            await getCurrentWindow().hide();
-            // await modifyWindowSize("compact");
+            try {
+                setClipboardError('');
+                selectClipboardItem(itemIndex);
+                // 历史列表使用 content_preview；粘贴时必须按 id 读取完整 content。
+                const fullItem = await invoke("get_history_id", {id: item.id});
+                let content = fullItem?.content || "";
+                const dataType = fullItem?.data_type || item.data_type || "";
 
-
-            // Alt+数字触发时，等待修饰键释放，避免模拟粘贴仍处于 Alt 状态而被系统当成菜单快捷键。
-            if (waitForModifierRelease) {
-                await new Promise((resolve) => setTimeout(resolve, 150));
+                if (dataType === "image" || dataType === "file") {
+                    const parsed = parseClipboardJson(content);
+                    if (!parsed) throw new Error('剪贴板记录已损坏');
+                    content = dataType === "image" ? parsed.base64 : parsed.files;
+                    if (typeof content !== 'string') throw new Error('剪贴板记录已损坏');
+                }
+                await getCurrentWindow().hide();
+                // Alt+数字触发时，等待修饰键释放，避免模拟粘贴仍处于 Alt 状态而被系统当成菜单快捷键。
+                if (waitForModifierRelease) {
+                    await new Promise((resolve) => setTimeout(resolve, 150));
+                }
+                await invoke("clipboard_control", {
+                    text: content,
+                    control: "write",
+                    paste: true,
+                    dataType
+                });
+                onClose?.();
+            } catch (error) {
+                setClipboardError(`使用剪贴板记录失败：${error}`);
+                await getCurrentWindow().show().catch(() => {});
             }
-
-            // 历史列表使用 content_preview；粘贴时必须按 id 读取完整 content。
-            const fullItem = await invoke("get_history_id", {id: item.id});
-            let content = fullItem?.content || "";
-            const dataType = fullItem?.data_type || item.data_type || "";
-
-            if (dataType === "image") {
-                content = JSON.parse(content).base64
-            } else if (dataType === "file") {
-                // 传递完整文件列表，支持多文件/文件夹粘贴。
-                content = JSON.parse(content).files
-            }
-            const result = await invoke("clipboard_control", {
-                text: content,
-                control: "write",
-                paste: true,
-                dataType
-            });
-            console.log('确认剪贴板内容', result);
-            onClose?.();
         }
     }
 
@@ -436,13 +449,17 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
         );
         invoke("get_history_part", {limit: 20, offset: offset})
             .then((res) => {
-                console.log('获取后20条数据', res)
                 if (res) {
                     setData(data.concat(res));
                     setOffset(offset + 20);
                     setList(data.concat(res));
                     setLoading(false);
                 }
+            })
+            .catch((error) => {
+                setLoading(false);
+                setList(data);
+                setClipboardError(`读取更多剪贴板历史失败：${error}`);
             });
     }
 
@@ -469,12 +486,16 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
         if (content.data_type === "text") {
             return <div>{content.content}</div>
         } else if (content.data_type === "image") {
-            console.log(content)
-            return (<img src={"data:image/jpeg;base64," + JSON.parse(content.content)?.base64}
+            const parsed = parseClipboardJson(content.content);
+            if (typeof parsed?.base64 !== 'string') return <div>记录已损坏</div>;
+            return (<img src={"data:image/jpeg;base64," + parsed.base64}
                          style={{maxWidth: "100%", maxHeight: "100%"}}></img>)
         } else if (content.data_type === "file") {
-            let content_ = JSON.parse(JSON.parse(content.content)?.files)
-            console.log("content-", content_)
+            const parsed = parseClipboardJson(content.content);
+            const content_ = parseClipboardJson(parsed?.files);
+            if (!Array.isArray(content_) || content_.some(item =>
+                !Array.isArray(item) || typeof item[0] !== 'string' || typeof item[1] !== 'string'
+            )) return <div>记录已损坏</div>;
             let max_length = 5
             let fontSize = "16px"
             for (let file of content_) {
@@ -500,15 +521,18 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
         if (content.data_type === "text") {
             return content.content
         } else if (content.data_type === "image") {
-            return JSON.parse(content.content)?.title
+            const title = parseClipboardJson(content.content)?.title;
+            return typeof title === 'string' ? title : "记录已损坏"
         } else if (content.data_type === "file") {
-            return JSON.parse(content.content)?.title
+            const title = parseClipboardJson(content.content)?.title;
+            return typeof title === 'string' ? title : "记录已损坏"
         }
     }
 
     return (
         <>
             <Wrapper/>
+            {clipboardError ? <div role="alert" style={{padding: '8px 14px', color: 'var(--danger, #d4380d)'}}>{clipboardError}</div> : null}
             <div style={{display: "flex", justifyContent: "center", flexDirection: "row", overflow: "hidden"}}>
                 <div className="clipboard-list-surface">
                     <div id="scrollableDiv"
@@ -575,7 +599,7 @@ const ClipboardComponent = ({onKeyDown, onClose}) => {
                         </div>
                         <div className="clipboard-metadata">
                             <span>{timestampToTime(data[selectIndex].create_time)}</span>
-                            <span>{data[selectIndex].content.split("\n").length} 行 · {data[selectIndex].content.length} 字符</span>
+                            <span>{String(data[selectIndex].content || '').split("\n").length} 行 · {String(data[selectIndex].content || '').length} 字符</span>
                         </div>
                     </> : <div className="clipboard-preview-empty">选择一条记录查看内容</div>}
                 </div>

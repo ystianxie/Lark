@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "build:desktop": "pnpm sdk:prepare && node scripts/validate-bundled-plugins.mjs && pnpm build",
+    "test:plugin-worker": "node scripts/test-plugin-worker.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "sdk:prepare": "node scripts/prepare-plugin-sdk.mjs"

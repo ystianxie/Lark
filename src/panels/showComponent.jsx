@@ -5,7 +5,7 @@ import "./showComponent.css";
 import PluginCreator from "./PluginCreator";
 import JsxPluginCreator from "./JsxPluginCreator";
 import PluginSettings from "./PluginSettings";
-import {modifyWindowSize} from "../template.jsx";
+import {modifyWindowSize} from "../appServices.jsx";
 
 function PluginIcon({plugin}) {
     const [failed, setFailed] = useState(false);

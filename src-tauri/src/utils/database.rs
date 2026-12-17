@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 const RECORD_SQLITE_FILE: &str = "record_data_v1.sqlite";
 const APP_FILE_INDEX_FILE: &str = "index_data_v1.sqlite";
+const SEARCH_RESULT_LIMIT: usize = 50;
 static RECORD_SCHEMA_READY: OnceLock<()> = OnceLock::new();
 static INDEX_SCHEMA_READY: OnceLock<()> = OnceLock::new();
 // Every connection that writes index_data_v1.sqlite takes a FIFO ticket before
@@ -28,7 +30,8 @@ struct IndexWriteQueue {
 struct IndexWriteGuard(&'static IndexWriteScheduler);
 
 impl IndexWriteScheduler {
-    fn acquire(&'static self) -> IndexWriteGuard {
+    fn acquire(&'static self, operation: &'static str) -> IndexWriteGuard {
+        let started = Instant::now();
         let mut queue = self
             .queue
             .lock()
@@ -40,6 +43,10 @@ impl IndexWriteScheduler {
                 .changed
                 .wait(queue)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        let waited = started.elapsed();
+        if waited >= std::time::Duration::from_millis(20) {
+            eprintln!("[IndexDiag] write_queue_wait operation={} wait_ms={}", operation, waited.as_millis());
         }
         IndexWriteGuard(self)
     }
@@ -57,7 +64,7 @@ impl Drop for IndexWriteGuard {
     }
 }
 
-fn schedule_index_write() -> IndexWriteGuard {
+fn schedule_index_write(operation: &'static str) -> IndexWriteGuard {
     INDEX_WRITE_SCHEDULER
         .get_or_init(|| IndexWriteScheduler {
             queue: Mutex::new(IndexWriteQueue {
@@ -66,7 +73,7 @@ fn schedule_index_write() -> IndexWriteGuard {
             }),
             changed: Condvar::new(),
         })
-        .acquire()
+        .acquire(operation)
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
@@ -570,8 +577,8 @@ impl IndexSQL {
     }
 
     pub fn init() {
-        let _write = schedule_index_write();
         INDEX_SCHEMA_READY.get_or_init(|| {
+            let _write = schedule_index_write("schema_init");
         // 创建数据库文件并连接及创建数据库
         let data_dir = app_data_dir().unwrap().join(APP_FILE_INDEX_FILE);
         if !Path::new(&data_dir).exists() {
@@ -639,6 +646,8 @@ impl IndexSQL {
             CREATE INDEX IF NOT EXISTS idx_file_generation_title ON file_index (generation, title);
             CREATE INDEX IF NOT EXISTS idx_file_generation_path ON file_index (generation, path);
             CREATE INDEX IF NOT EXISTS idx_file_title_nocase ON file_index (title COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_file_pinyin_nocase ON file_index (pinyin COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_file_abb_nocase ON file_index (abb COLLATE NOCASE);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_file_index_path_unique ON file_index (path);
             CREATE TABLE IF NOT EXISTS file_index_staging
             (
@@ -650,7 +659,7 @@ impl IndexSQL {
     }
 
     pub fn insert_file_index(&self, r: &FileIndex) -> Result<i64> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("insert_file_index");
         let sql = "insert into file_index (title,path,desc,type,md5) values (?1,?2,?3,?4,?5)";
         let md5 = string_factory::md5(r.path.as_str());
         let res = self
@@ -666,7 +675,7 @@ impl IndexSQL {
     }
 
     pub fn insert_file_indexes(&mut self, paths: Vec<FileIndex>) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("insert_file_indexes");
         println!("开始提交索引:{:?}", &paths.len());
         let tx = self.conn.transaction()?;
         {
@@ -697,7 +706,7 @@ impl IndexSQL {
     /// 在一个事务内应用一批增量文件索引变更。
     /// 全量 generation 重建仍使用 staging 接口；两者不应并发调用。
     pub fn apply_file_changes(&mut self, changes: &[FileIndexChange]) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("apply_file_changes");
         let tx = self.conn.transaction()?;
         for change in changes {
             match change {
@@ -744,7 +753,7 @@ impl IndexSQL {
     }
 
     pub fn begin_file_generation(&self) -> Result<i64> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("begin_file_generation");
         let generation: i64 = self.conn.query_row(
             "SELECT COALESCE(MAX(generation), 0) + 1 FROM file_index",
             [],
@@ -755,7 +764,8 @@ impl IndexSQL {
     }
 
     pub fn insert_file_generation(&mut self, _generation: i64, paths: &[FileIndex]) -> Result<()> {
-        let _write = schedule_index_write();
+        let started = Instant::now();
+        let _write = schedule_index_write("insert_file_generation");
         let tx = self.conn.transaction()?;
         let mut stmt = tx.prepare("INSERT OR REPLACE INTO file_index_staging (title,path,desc,pinyin,abb,type,md5) VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
         for path in paths {
@@ -772,11 +782,15 @@ impl IndexSQL {
         }
         drop(stmt);
         tx.commit()?;
+        let elapsed = started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(20) {
+            eprintln!("[IndexDiag] scan_batch rows={} elapsed_ms={}", paths.len(), elapsed.as_millis());
+        }
         Ok(())
     }
 
     pub fn commit_file_generation(&mut self, generation: i64) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("commit_file_generation");
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM file_index", [])?;
         tx.execute("INSERT INTO file_index (title,path,desc,pinyin,abb,type,md5,generation) SELECT title,path,desc,pinyin,abb,type,md5,?1 FROM file_index_staging", [generation])?;
@@ -786,7 +800,7 @@ impl IndexSQL {
     }
 
     pub fn insert_app_index(&self, r: &FileIndex) -> Result<i64> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("insert_app_index");
         let sql = "insert into app_index (title,path,desc,arguments,icon,pinyin,abb,md5,target_path,source) values (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)";
         let md5 = string_factory::md5(r.path.as_str());
         let res = self.conn.execute(
@@ -814,7 +828,7 @@ impl IndexSQL {
     }
 
     pub fn insert_app_indexes(&mut self, paths: Vec<FileIndex>) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("insert_app_indexes");
         println!("开始提交索引:{:?}", &paths.len());
         let tx = self.conn.transaction()?;
         {
@@ -858,7 +872,7 @@ impl IndexSQL {
     }
 
     pub fn replace_discovered_app_indexes(&mut self, paths: Vec<FileIndex>) -> Result<usize> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("replace_discovered_app_indexes");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -914,7 +928,7 @@ impl IndexSQL {
     }
 
     pub fn upsert_custom_app_index(&mut self, app: &FileIndex) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("upsert_custom_app_index");
         let md5 = string_factory::md5(&app.path);
         let tx = self
             .conn
@@ -1010,7 +1024,7 @@ impl IndexSQL {
     }
 
     pub fn delete_custom_app_index(&self, id: i64) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("delete_custom_app_index");
         self.conn.execute(
             "DELETE FROM app_index WHERE id = ?1 AND is_custom = 1",
             [id],
@@ -1019,14 +1033,13 @@ impl IndexSQL {
     }
 
     pub fn clear_discovered_app_indexes(&self) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("clear_discovered_app_indexes");
         self.conn
             .execute("DELETE FROM app_index WHERE is_custom = 0", [])?;
         Ok(())
     }
 
     pub fn find_app(&self, keyword: &str, offset: i32) -> Result<Vec<FileIndex>> {
-        const LIMIT: i64 = 30;
         let keyword = keyword.trim();
         if keyword.is_empty() {
             return Ok(Vec::new());
@@ -1063,7 +1076,13 @@ impl IndexSQL {
              length(title), title COLLATE NOCASE
              LIMIT ?4 OFFSET ?5";
         let mut stmt = self.conn.prepare(sql)?;
-        let mut rows = stmt.query(rusqlite::params![keyword, prefix, contains, LIMIT, offset])?;
+        let mut rows = stmt.query(rusqlite::params![
+            keyword,
+            prefix,
+            contains,
+            SEARCH_RESULT_LIMIT as i64,
+            offset
+        ])?;
         let mut res = vec![];
         while let Some(row) = rows.next()? {
             let r = FileIndex {
@@ -1158,7 +1177,6 @@ impl IndexSQL {
         keyword: &str,
         offset: i32,
     ) -> Result<Vec<FileIndex>> {
-        const LIMIT: usize = 30;
         if table != "file" {
             anyhow::bail!("layered keyword search only supports file_index");
         }
@@ -1176,7 +1194,7 @@ impl IndexSQL {
         let prefix = format!("{}%", escaped);
         let contains = format!("%{}%", escaped);
         let offset = offset.max(0) as usize;
-        let target_count = offset.saturating_add(LIMIT);
+        let target_count = offset.saturating_add(SEARCH_RESULT_LIMIT);
         let mut results = Vec::with_capacity(target_count);
         let mut remaining = target_count as i64;
 
@@ -1225,7 +1243,11 @@ impl IndexSQL {
 
         // Keep one-character queries index-friendly and avoid broad pinyin/path scans.
         if keyword.chars().count() < 2 {
-            return Ok(results.into_iter().skip(offset).take(LIMIT).collect());
+            return Ok(results
+                .into_iter()
+                .skip(offset)
+                .take(SEARCH_RESULT_LIMIT)
+                .collect());
         }
 
         // The index already stores full pinyin and initials. Keep filename matches
@@ -1276,11 +1298,15 @@ impl IndexSQL {
             )?;
             results.extend(rows);
         }
-        Ok(results.into_iter().skip(offset).take(LIMIT).collect())
+        Ok(results
+            .into_iter()
+            .skip(offset)
+            .take(SEARCH_RESULT_LIMIT)
+            .collect())
     }
 
     pub fn delete_by_id(&self, table: &str, id: i64) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("delete_by_id");
         let sql = &format!("delete from {}_index where id = ?1", table);
         self.conn.execute(sql, [id.to_string()])?;
         Ok(())
@@ -1308,7 +1334,7 @@ impl IndexSQL {
     }
 
     pub fn clear_data(&self, table: &str) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("clear_data");
         let sql = &format!("delete from {}_index", table);
         self.conn.execute(sql, ())?;
         Ok(())
@@ -1326,7 +1352,7 @@ impl IndexSQL {
     }
 
     fn update_create_time(&self, table: &str, r: &FileIndex) -> Result<()> {
-        let _write = schedule_index_write();
+        let _write = schedule_index_write("update_create_time");
         let sql = &format!("update {}_index set create_time = ?1 where id = ?2", table);
         // 获取当前毫秒级时间戳
         let now = chrono::Local::now().timestamp_millis() as u64;
@@ -1351,6 +1377,8 @@ mod file_search_tests {
                 pinyin TEXT DEFAULT '', abb TEXT DEFAULT ''
             );
             CREATE INDEX idx_file_title_nocase ON file_index (title COLLATE NOCASE);
+            CREATE INDEX idx_file_pinyin_nocase ON file_index (pinyin COLLATE NOCASE);
+            CREATE INDEX idx_file_abb_nocase ON file_index (abb COLLATE NOCASE);
             "#,
         )
         .unwrap();
@@ -1470,6 +1498,23 @@ mod file_search_tests {
             .map(|file| file.title)
             .collect();
         assert_eq!(titles, vec!["plan.txt", "planet.txt"]);
+    }
+
+    #[test]
+    fn file_search_returns_up_to_fifty_results() {
+        let db = test_index(&[]);
+        for index in 0..55 {
+            add_search_file(
+                &db,
+                &format!("match-{index:02}.txt"),
+                &format!(r"C:\root\match-{index:02}.txt"),
+                "txt",
+                "",
+                "",
+            );
+        }
+
+        assert_eq!(db.find_by_keyword("file", "match", 0).unwrap().len(), 50);
     }
 
     #[test]
@@ -1616,12 +1661,12 @@ mod app_index_tests {
     #[test]
     fn app_queries_continue_while_index_writers_wait_in_the_queue() {
         let db = test_index();
-        let writer = schedule_index_write();
+        let writer = schedule_index_write("test_writer");
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let waiter = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let _write = schedule_index_write();
+            let _write = schedule_index_write("test_waiter");
             acquired_tx.send(()).unwrap();
         });
 
@@ -1707,6 +1752,23 @@ mod app_index_tests {
 
         assert!(db.find_app("   ", 0).unwrap().is_empty());
         assert_eq!(db.find_app("code", -10).unwrap()[0].title, "Code");
+    }
+
+    #[test]
+    fn app_search_returns_up_to_fifty_results() {
+        let db = test_index();
+        for index in 0..55 {
+            insert_search_app(
+                &db,
+                &format!("Tool {index:02}"),
+                &format!(r"C:\apps\tool-{index:02}.exe"),
+                "",
+                "",
+                &index.to_string(),
+            );
+        }
+
+        assert_eq!(db.find_app("tool", 0).unwrap().len(), 50);
     }
 
     #[test]

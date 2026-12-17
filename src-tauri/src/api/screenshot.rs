@@ -1,5 +1,6 @@
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +42,7 @@ pub struct DeleteScreenshotRequest {
 /// to disk before they make a selection.
 #[tauri::command]
 pub fn capture_screen() -> Result<ScreenCapture, String> {
-    let capture = capture_screen_raw()?;
+    let capture = capture_screen_raw(None)?;
     Ok(ScreenCapture {
         pixels: encode_pixels(capture.pixels),
         width: capture.width,
@@ -51,30 +52,48 @@ pub fn capture_screen() -> Result<ScreenCapture, String> {
     })
 }
 
-fn capture_screen_raw() -> Result<RawScreenCapture, String> {
+fn capture_screen_raw(capture_id: Option<&str>) -> Result<RawScreenCapture, String> {
     #[cfg(target_os = "windows")]
     {
-        capture_screen_windows()
+        capture_screen_windows(capture_id)
     }
     #[cfg(not(target_os = "windows"))]
     {
-        capture_screen_xcap()
+        capture_screen_xcap(capture_id)
     }
 }
 
-/// Binary variant used by the screenshot overlay. Returning `Response` makes
-/// Tauri use its binary IPC path instead of serializing every pixel as JSON.
-/// Packet layout: width/height (u32), left/top (i32), pixel length (u32), RGBA.
+/// Binary variant used by the screenshot overlay.
+/// Packet layout: width/height (u32), left/top (i32), capture ms (u32), RGBA.
 #[tauri::command]
-pub fn capture_screen_binary() -> Result<tauri::ipc::Response, String> {
-    let capture = capture_screen_raw()?;
+pub fn capture_screen_binary(capture_id: String) -> Result<tauri::ipc::Response, String> {
+    let capture_started = Instant::now();
+    let capture = capture_screen_raw(Some(&capture_id))?;
+    let capture_ms = capture_started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    log::info!(
+        "[ScreenshotPerf] captureId={capture_id} step=native-capture-total durationUs={} width={} height={}",
+        capture_started.elapsed().as_micros(),
+        capture.width,
+        capture.height
+    );
+    let packet_started = Instant::now();
     let mut packet = Vec::with_capacity(20 + capture.pixels.len());
     packet.extend_from_slice(&capture.width.to_le_bytes());
     packet.extend_from_slice(&capture.height.to_le_bytes());
     packet.extend_from_slice(&capture.left.to_le_bytes());
     packet.extend_from_slice(&capture.top.to_le_bytes());
-    packet.extend_from_slice(&(capture.pixels.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&capture_ms.to_le_bytes());
     packet.extend_from_slice(&capture.pixels);
+    log::info!(
+        "[ScreenshotPerf] captureId={capture_id} step=packet-build durationUs={} bytes={}",
+        packet_started.elapsed().as_micros(),
+        packet.len()
+    );
+    log::info!(
+        "[ScreenshotPerf] captureId={capture_id} step=native-command-total durationUs={} pixels={}",
+        capture_started.elapsed().as_micros(),
+        capture.pixels.len()
+    );
     Ok(tauri::ipc::Response::new(packet))
 }
 
@@ -84,7 +103,7 @@ fn encode_pixels(pixels: Vec<u8>) -> String {
 
 /// 使用 xcap 库的高性能截图实现（使用 Windows.Graphics.Capture API）
 #[cfg(not(target_os = "windows"))]
-fn capture_screen_xcap() -> Result<RawScreenCapture, String> {
+fn capture_screen_xcap(_capture_id: Option<&str>) -> Result<RawScreenCapture, String> {
     use xcap::Monitor;
 
     // 获取所有显示器
@@ -172,7 +191,7 @@ fn capture_screen_xcap() -> Result<RawScreenCapture, String> {
 }
 
 #[cfg(target_os = "windows")]
-fn capture_screen_windows() -> Result<RawScreenCapture, String> {
+fn capture_screen_windows(capture_id: Option<&str>) -> Result<RawScreenCapture, String> {
     use std::mem::size_of;
     use std::ptr::null_mut;
     use windows::Win32::Foundation::HWND;
@@ -186,6 +205,7 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
         SM_YVIRTUALSCREEN,
     };
 
+    let setup_started = Instant::now();
     let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
     let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
@@ -214,6 +234,15 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
     }
 
     let previous = unsafe { SelectObject(memory_dc, bitmap) };
+    if let Some(capture_id) = capture_id {
+        log::info!(
+            "[ScreenshotPerf] captureId={capture_id} step=native-setup durationUs={} width={} height={}",
+            setup_started.elapsed().as_micros(),
+            width,
+            height
+        );
+    }
+    let bitblt_started = Instant::now();
     let copied = unsafe {
         BitBlt(
             memory_dc,
@@ -228,6 +257,12 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
         )
         .is_ok()
     };
+    if let Some(capture_id) = capture_id {
+        log::info!(
+            "[ScreenshotPerf] captureId={capture_id} step=bitblt durationUs={}",
+            bitblt_started.elapsed().as_micros()
+        );
+    }
     if !previous.is_invalid() {
         unsafe { SelectObject(memory_dc, previous) };
     }
@@ -256,6 +291,7 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
 
     let mut pixels_rgba = vec![0u8; (width as usize) * (height as usize) * 4];
 
+    let getdibits_started = Instant::now();
     let lines = unsafe {
         GetDIBits(
             memory_dc,
@@ -267,6 +303,12 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
             DIB_RGB_COLORS,
         )
     };
+    if let Some(capture_id) = capture_id {
+        log::info!(
+            "[ScreenshotPerf] captureId={capture_id} step=getdibits durationUs={}",
+            getdibits_started.elapsed().as_micros()
+        );
+    }
     unsafe {
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(memory_dc);
@@ -276,9 +318,17 @@ fn capture_screen_windows() -> Result<RawScreenCapture, String> {
         return Err("读取桌面像素失败".to_string());
     }
 
+    let rgba_convert_started = Instant::now();
     for pixel in pixels_rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
         pixel[3] = 255;
+    }
+    if let Some(capture_id) = capture_id {
+        log::info!(
+            "[ScreenshotPerf] captureId={capture_id} step=rgba-convert durationUs={} pixels={}",
+            rgba_convert_started.elapsed().as_micros(),
+            pixels_rgba.len() / 4
+        );
     }
 
     Ok(RawScreenCapture {

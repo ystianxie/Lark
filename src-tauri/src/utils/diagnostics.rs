@@ -289,10 +289,12 @@ fn redirect_windows_streams() -> io::Result<()> {
     use windows::Win32::{
         Foundation::HANDLE,
         System::{
-            Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
+            Console::{SetConsoleOutputCP, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE},
             Pipes::CreatePipe,
         },
     };
+    // The captured UTF-8 stream is also mirrored to the attached Windows console.
+    unsafe { SetConsoleOutputCP(65001) }.map_err(io::Error::other)?;
     for (kind, name) in [(STD_OUTPUT_HANDLE, "stdout"), (STD_ERROR_HANDLE, "stderr")] {
         let mut read = HANDLE::default();
         let mut write = HANDLE::default();

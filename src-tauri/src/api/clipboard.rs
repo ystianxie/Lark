@@ -678,15 +678,17 @@ impl ClipboardWatcher {
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn get_history_all() -> Vec<Record> {
+pub fn get_history_all() -> Result<Vec<Record>, String> {
     let db = database::RecordSQL::new();
-    db.find_all().unwrap()
+    db.find_all().map_err(|error| error.to_string())
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn get_history_part(limit: i32, offset: i32) -> Vec<Record> {
+pub fn get_history_part(limit: i32, offset: i32) -> Result<Vec<Record>, String> {
     let db = database::RecordSQL::new();
-    let mut result: Vec<Record> = db.find_part(limit, offset).unwrap();
+    let mut result = db
+        .find_part(limit, offset)
+        .map_err(|error| error.to_string())?;
     let mut app_icon_list: HashMap<String, String> = HashMap::new();
     let db_app = database::IndexSQL::new();
     for record in &mut result {
@@ -695,11 +697,12 @@ pub fn get_history_part(limit: i32, offset: i32) -> Vec<Record> {
         } else {
             record.source_path.to_lowercase()
         };
-        let icon = app_icon_list.get(&cache_key);
-        if icon.is_none() {
+        if let Some(icon) = app_icon_list.get(&cache_key) {
+            record.app_icon = icon.clone();
+        } else {
             let r = db_app
                 .find_app_icon(&record.source, &record.source_path)
-                .unwrap();
+                .unwrap_or_default();
             let mut resolved_icon = r.icon;
             #[cfg(target_os = "windows")]
             if resolved_icon.is_empty() && !record.source_path.is_empty() {
@@ -709,21 +712,19 @@ pub fn get_history_part(limit: i32, offset: i32) -> Vec<Record> {
             }
             record.app_icon = resolved_icon.clone();
             app_icon_list.insert(cache_key, resolved_icon);
-        } else {
-            record.app_icon = icon.unwrap().clone();
         }
     }
-    result
+    Ok(result)
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn get_history_search(_keyword: &str, _offset: i32) -> Vec<Record> {
+pub fn get_history_search(_keyword: &str, _offset: i32) -> Result<Vec<Record>, String> {
     let db = database::RecordSQL::new();
-    db.find_all().unwrap()
+    db.find_all().map_err(|error| error.to_string())
 }
 
 #[tauri::command(rename_all = "camelCase")]
-pub fn get_history_id(id: u64) -> Record {
+pub fn get_history_id(id: u64) -> Result<Record, String> {
     let db = database::RecordSQL::new();
-    db.find_by_id(id).unwrap()
+    db.find_by_id(id).map_err(|error| error.to_string())
 }

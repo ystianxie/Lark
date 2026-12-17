@@ -279,11 +279,17 @@ pub fn search_files(keyword: &str) -> Vec<HashMap<String, String>> {
 
 pub fn search_file_index(keyword: &str, offset: i32) -> Vec<FileIndex> {
     let db = IndexSQL::new();
-    db.find_by_keyword("file", keyword, offset)
+    let query_started = std::time::Instant::now();
+    let results = db.find_by_keyword("file", keyword, offset)
         .unwrap_or_else(|error| {
             eprintln!("file search failed: {error:#}");
             Vec::new()
-        })
+        });
+    let elapsed = query_started.elapsed();
+    if elapsed >= std::time::Duration::from_millis(20) {
+        eprintln!("[IndexDiag] slow_file_search_query_ms={} result_count={}", elapsed.as_millis(), results.len());
+    }
+    results
 }
 
 /// 将文件系统路径转换为增量索引记录。路径不存在或无法读取元数据时返回 None。
@@ -318,11 +324,17 @@ pub fn file_path_to_index(path: &std::path::Path) -> Option<FileIndex> {
 }
 pub fn search_app_index(keyword: &str, offset: i32) -> Vec<FileIndex> {
     let db = IndexSQL::new();
+    let query_started = std::time::Instant::now();
     if let Ok(result) = db.find_app(keyword, offset) {
+        let elapsed = query_started.elapsed();
+        if elapsed >= std::time::Duration::from_millis(20) {
+            eprintln!("[IndexDiag] slow_app_search_query_ms={} result_count={}", elapsed.as_millis(), result.len());
+        }
         // Do not apply discovery filters here. This query also returns
         // explicitly added applications, which users are allowed to keep.
         return result;
     }
+    eprintln!("[IndexDiag] app_search_query_failed_ms={}", query_started.elapsed().as_millis());
     vec![FileIndex {
         ..Default::default()
     }]
@@ -1137,6 +1149,37 @@ fn file_scanning(
     skip_dirs: Vec<String>,
     skip_extensions: Vec<String>,
 ) -> Result<(), String> {
+    let scan_started = std::time::Instant::now();
+    let mut indexed_count = 0usize;
+    #[cfg(target_os = "windows")]
+    struct BackgroundScanPriority;
+
+    #[cfg(target_os = "windows")]
+    impl BackgroundScanPriority {
+        fn new() -> Self {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            };
+
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+            Self
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    impl Drop for BackgroundScanPriority {
+        fn drop(&mut self) {
+            use windows::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+
+            let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    let _background_priority = BackgroundScanPriority::new();
+
     fn is_hidden(entry: &DirEntry) -> bool {
         entry
             .file_name()
@@ -1221,6 +1264,7 @@ fn file_scanning(
                     file_type,
                     ..Default::default()
                 });
+                indexed_count += 1;
                 if batch.len() >= 500 {
                     let current = std::mem::take(&mut *batch);
                     drop(batch);
@@ -1244,6 +1288,7 @@ fn file_scanning(
         }
     }
     println!("磁盘扫描完成！");
+    eprintln!("[IndexDiag] scan_complete rows={} elapsed_ms={}", indexed_count, scan_started.elapsed().as_millis());
     Ok(())
 }
 

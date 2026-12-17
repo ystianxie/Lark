@@ -1,4 +1,5 @@
 import "./app.css";
+import "./SearchResults.css";
 import React, {Suspense} from "react";
 import {flushSync} from "react-dom";
 import {LogicalPosition} from "@tauri-apps/api/window";
@@ -21,6 +22,7 @@ import {schedulePluginExecution} from "./pluginExecution";
 import {getAppLocationPath} from "./utils/appLocation";
 import ResultContextMenu from "./ResultContextMenu";
 import PluginView from "./PluginView";
+import ErrorBoundary from "./ErrorBoundary";
 import {useLocalStorage} from "react-use";
 import {
     getMaterialFileIcon,
@@ -37,13 +39,24 @@ import {
     getWindowPosition,
     loadCustomComponent,
     initAppHabitDB,
-} from "./template.jsx";
+} from "./appServices.jsx";
 
 const SubpageComponent = React.lazy(() =>
     import("./template.jsx").then((mod) => ({default: mod.SubpageComponent}))
 );
 const TemplateComponent = React.lazy(() =>
     import("./template.jsx").then((mod) => ({default: mod.TemplateComponent}))
+);
+
+const loadingResult = (
+    <div className="searchResults" role="status" aria-live="polite">
+        <div className="templateComponent search-result--utility">
+            <div className="templateBaseIcon">…</div>
+            <div className="templateContent">
+                <div className="templateTitle">加载中…</div>
+            </div>
+        </div>
+    </div>
 );
 
 function getResultShortcutNumber(event) {
@@ -211,17 +224,30 @@ const App = () => {
 
     const startScreenshotCapture = async () => {
         console.log("[Screenshot] startScreenshotCapture 被调用");
-        console.time("[Screenshot] 总耗时");
         if (screenshotCaptureRef.current) {
             console.log("[Screenshot] 截图已在进行中，跳过");
             return;
         }
+        const captureId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const captureStartedAt = performance.now();
+        const elapsed = startedAt => Math.round((performance.now() - startedAt) * 10) / 10;
+        const logStep = (step, startedAt, details = {}) => console.info('[ScreenshotPerf]', {
+            captureId,
+            step,
+            durationMs: elapsed(startedAt),
+            totalMs: elapsed(captureStartedAt),
+            ...details,
+        });
+        console.info('[ScreenshotPerf]', {captureId, step: 'start'});
         // Mark the capture as active before hiding the window so the global
         // blur handler does not treat the transition as a normal auto-hide.
         screenshotCaptureRef.current = {pending: true};
         try {
+            let stepStartedAt = performance.now();
             await suspendNativeAppearanceEffect(true);
-            console.time("[Screenshot] 1-获取窗口状态");
+            logStep('suspend-native-appearance', stepStartedAt);
+
+            stepStartedAt = performance.now();
             // 并行获取窗口状态，避免串行等待
             const [size, position, alwaysOnTop, visible] = await Promise.all([
                 appWindow.outerSize(),
@@ -230,15 +256,21 @@ const App = () => {
                 appWindow.isVisible()
             ]);
             screenshotWindowState.current = {size, position, alwaysOnTop, visible};
-            console.timeEnd("[Screenshot] 1-获取窗口状态");
+            logStep('read-window-state', stepStartedAt);
 
-            console.time("[Screenshot] 2-隐藏窗口+延迟");
+            stepStartedAt = performance.now();
             await appWindow.hide();
-            await waitForScreenshotWindowHidden();
-            console.timeEnd("[Screenshot] 2-隐藏窗口+延迟");
+            logStep('hide-window', stepStartedAt);
 
-            console.time("[Screenshot] 3-调用capture_screen");
-            const binaryResponse = await invoke('capture_screen_binary');
+            stepStartedAt = performance.now();
+            await waitForScreenshotWindowHidden();
+            logStep('wait-window-hidden', stepStartedAt);
+
+            stepStartedAt = performance.now();
+            const binaryResponse = await invoke('capture_screen_binary', {captureId});
+            logStep('native-capture-and-ipc', stepStartedAt, {bytes: binaryResponse.byteLength});
+
+            stepStartedAt = performance.now();
             const binary = binaryResponse instanceof ArrayBuffer
                 ? new Uint8Array(binaryResponse)
                 : new Uint8Array(binaryResponse.buffer, binaryResponse.byteOffset, binaryResponse.byteLength);
@@ -249,50 +281,82 @@ const App = () => {
                 height: header.getUint32(4, true),
                 left: header.getInt32(8, true),
                 top: header.getInt32(12, true),
-                pixels: binary.subarray(20, 20 + header.getUint32(16, true)),
             };
-            console.timeEnd("[Screenshot] 3-调用capture_screen");
-            console.log("[Screenshot] 截图完成", {width: capture.width, height: capture.height, pixelsLength: capture.pixels.length});
+            const expectedPixelBytes = capture.width * capture.height * 4;
+            const pixelOffset = 20;
+            const headerValue = header.getUint32(16, true);
+            if (!capture.width || !capture.height || !Number.isSafeInteger(expectedPixelBytes) || binary.byteLength !== pixelOffset + expectedPixelBytes) {
+                throw new Error('截图像素数据长度无效');
+            }
+            // Older native builds stored pixel length here; current builds store capture duration.
+            if (headerValue !== expectedPixelBytes && headerValue > 60000) {
+                throw new Error('截图二进制数据无效');
+            }
+            capture.nativeCaptureMs = headerValue === expectedPixelBytes ? null : headerValue;
+            capture.pixels = binary.subarray(pixelOffset);
+            logStep('parse-capture', stepStartedAt, {
+                width: capture.width,
+                height: capture.height,
+                pixelBytes: capture.pixels.length,
+                nativeCaptureMs: capture.nativeCaptureMs,
+            });
 
-            console.time("[Screenshot] 4-Canvas渲染");
-            // 将原始像素数据渲染到 Canvas，生成 dataURL
+            stepStartedAt = performance.now();
             const canvas = document.createElement('canvas');
             canvas.width = capture.width;
             canvas.height = capture.height;
+            const pixels = new Uint8ClampedArray(
+                binary.buffer,
+                binary.byteOffset + pixelOffset,
+                capture.pixels.length,
+            );
+            const imageData = new ImageData(pixels, capture.width, capture.height);
             const ctx = canvas.getContext('2d');
-            const imageData = ctx.createImageData(capture.width, capture.height);
-            const pixels = imageData.data;
-            pixels.set(capture.pixels);
-            ctx.putImageData(imageData, 0, 0);
-            const dataUrl = canvas.toDataURL('image/png', 0.8);  // 质量 0.8，压缩一下
-            console.timeEnd("[Screenshot] 4-Canvas渲染");
+            logStep('create-canvas-image-data', stepStartedAt);
 
-            console.time("[Screenshot] 5-设置窗口");
+            stepStartedAt = performance.now();
+            ctx.putImageData(imageData, 0, 0);
+            logStep('put-image-data', stepStartedAt);
+
+            stepStartedAt = performance.now();
             // 并行执行窗口设置操作
             await Promise.all([
                 appWindow.setSize(new PhysicalSize(capture.width, capture.height)),
                 appWindow.setPosition(new PhysicalPosition(capture.left, capture.top)),
                 appWindow.setAlwaysOnTop(true)
             ]);
-            console.timeEnd("[Screenshot] 5-设置窗口");
+            logStep('configure-capture-window', stepStartedAt);
 
-            console.time("[Screenshot] 6-React状态更新");
+            stepStartedAt = performance.now();
             setScreenshotResult(null);
-            const captureWithDataUrl = {dataUrl, width: capture.width, height: capture.height};
-            screenshotCaptureRef.current = captureWithDataUrl;
-            console.timeEnd("[Screenshot] 6-React状态更新");
+            logStep('prepare-react-state', stepStartedAt);
 
-            console.time("[Screenshot] 6-显示窗口");
+            stepStartedAt = performance.now();
             await appWindow.show();
+            logStep('show-window', stepStartedAt);
+
+            stepStartedAt = performance.now();
             await focusScreenshotWindow();
+            logStep('focus-window', stepStartedAt);
             // 挂载遮罩要放在原生窗口获得焦点之后，否则遮罩的 focus()
             // 可能在窗口隐藏时执行失败，后续 Escape 也就收不到了。
+            stepStartedAt = performance.now();
+            const captureWithDataUrl = {
+                canvas,
+                width: capture.width,
+                height: capture.height,
+                perf: {captureId, startedAt: captureStartedAt},
+            };
+            screenshotCaptureRef.current = captureWithDataUrl;
             setScreenshotCapture(captureWithDataUrl);
-            console.timeEnd("[Screenshot] 6-显示窗口");
-
-            console.timeEnd("[Screenshot] 总耗时");
-            console.log("[Screenshot] 截图界面已显示");
+            logStep('dispatch-overlay-render', stepStartedAt);
         } catch (error) {
+            console.error('[ScreenshotPerf]', {
+                captureId,
+                step: 'failed',
+                totalMs: elapsed(captureStartedAt),
+                error: String(error),
+            });
             console.error('[Screenshot] 启动截图失败', error);
             await restoreScreenshotWindow();
         }
@@ -407,6 +471,8 @@ const App = () => {
         if (nextInfo?.type === "panel") {
             setKeywordComponent([]);
             setSelectedIndex(-1);
+            setInputValue("");
+            if (inputBox.current) inputBox.current.value = "";
         }
         updateComponentInfo(nextInfo);
     }
@@ -467,7 +533,7 @@ const App = () => {
         setComponent(null);
         setComponentInfo("");
         setActivePluginWorkflow(null);
-        setKeywordComponent(components);
+        setKeywordComponent(components || []);
         setIsComposing({status: false, ppos: 0});
         setFnDown(false);
         firstVisibleResultIndex.current = 0;
@@ -1045,34 +1111,6 @@ const App = () => {
             if (inputBox.current) {
                 inputBox.current.value = inputValue;
             }
-            if (inputValue === "-" && !activePluginWorkflow && !componentInfo?.type) {
-                function deleteIndexedDB(dbName) {
-                    return new Promise((resolve, reject) => {
-                        const request = indexedDB.deleteDatabase(dbName);
-
-                        request.onsuccess = () => {
-                            console.log(`Database ${dbName}   successfully`);
-                            resolve();
-                        };
-
-                        request.onerror = (event) => {
-                            console.error(
-                                `Error deleting database ${dbName}:`,
-                                event.target.error
-                            );
-                            reject(event.target.error);
-                        };
-
-                        request.onblocked = () => {
-                            console.warn(`Database ${dbName} delete blocked`);
-                        };
-                    });
-                }
-
-                setDbList([]);
-                return deleteIndexedDB("lark").then(() => {
-                });
-            }
             let searchType = "app";
             if (componentInfo?.title === "文件搜索") {
                 searchType = "file";
@@ -1082,7 +1120,6 @@ const App = () => {
                 searchType = "pistol";
             }
             const isAppSearch = searchType === "app" || searchType === "pistol";
-            console.log("搜索类型", searchType);
             let result = [];
             if (activePluginWorkflow) {
                 try {
@@ -1133,8 +1170,6 @@ const App = () => {
                             data: inputValue,
                             desc: "使用默认浏览器打开url",
                         });
-                        if (!isCurrent()) return;
-                        await modifyWindowSize(result.length || "compact");
                     }
                 }
                 // 如果是搜索app时，尝试获取缓存
@@ -1150,7 +1185,6 @@ const App = () => {
                         componentName: componentInfo?.title || "",
                         inputValue,
                         offset: searchOffset,
-                        params: {},
                     });
                 }
                 if (!isCurrent()) return;
@@ -1310,7 +1344,6 @@ const App = () => {
                 await modifyWindowSize("compact");
             }
             if (!isCurrent()) return;
-            console.log(result);
             setKeywordComponent(result);
             setSelectedIndex(0);
         };
@@ -1550,9 +1583,6 @@ const App = () => {
         initAppHabitDB(appHabitDB, setAppHabitDB, dbList, setDbList);
     }, [appHabitDB]);
 
-    useEffect(() => {
-        console.log("新值：", keywordComponent);
-    }, [keywordComponent]);
     return <>
         <div id="mainDiv" data-tauri-drag-region>
             <div style={{width: "100%", height: "51.5px", margin_bottom: "5px"}}>
@@ -1621,8 +1651,8 @@ const App = () => {
                         }}
                     />
                 </div>
-                {keywordComponent ? (
-                    <Suspense fallback={<div>Loading...</div>}>
+                {keywordComponent.length > 0 ? (
+                    <Suspense fallback={loadingResult}>
                         <TemplateComponent
                             {...{
                                 components: keywordComponent,
@@ -1638,14 +1668,23 @@ const App = () => {
                 ) : null}
                 {resultMenu && <ResultContextMenu menu={resultMenu}
                     onClose={() => setResultMenu(null)} onAction={runResultMenuAction} />}
-                {componentInfo?.type === "panel" && componentInfo.pluginManifest ? (
-                    <PluginView
-                        manifest={componentInfo.pluginManifest}
-                        input={componentInfo.input || ""}
-                        onClose={() => initStatus()}
-                    />
-                ) : componentInfo ? (
-                    <SubpageComponent component={componentInfo} keyDown={keyDown}
+                <ErrorBoundary key={`${componentInfo?.data || componentInfo?.pluginManifest?.id || "panel"}:${componentInfo?.translationRequestId || ""}`}
+                               onReset={() => {
+                                   initStatus();
+                                   inputBox.current?.focus();
+                               }}>
+                  <Suspense fallback={loadingResult}>
+                    {componentInfo?.type === "panel" && componentInfo.pluginManifest ? (
+                        <PluginView
+                            manifest={componentInfo.pluginManifest}
+                            input={componentInfo.input || ""}
+                            onClose={() => {
+                                initStatus();
+                                inputBox.current?.focus();
+                            }}
+                        />
+                    ) : componentInfo ? (
+                        <SubpageComponent component={componentInfo} keyDown={keyDown}
                                       pluginLibraryProps={componentInfo.data === "showComponent" ? {
                                           panelDropHandlerRef,
                                           plugins: pluginList,
@@ -1672,8 +1711,10 @@ const App = () => {
                                               inputBox.current?.focus();
                                           },
                                       } : undefined}
-                    />
-                ) : null}
+                        />
+                    ) : null}
+                  </Suspense>
+                </ErrorBoundary>
             </div>
         </div>
         {screenshotCapture && !screenshotResult && <ScreenshotOverlay capture={screenshotCapture} result={null}
