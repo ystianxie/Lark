@@ -12,7 +12,7 @@ def parse_timestamp(value):
     # 13 位通常是毫秒，统一转换为 Unix 秒。
     if abs(number) >= 1e11:
         number /= 1000
-    return dt.datetime.fromtimestamp(number).astimezone()
+    return dt.datetime.fromtimestamp(number, dt.timezone.utc).astimezone()
 
 
 def result(title, value, description=""):
@@ -27,8 +27,15 @@ def convert(value):
         result(now.strftime("%Y-%m-%d %H:%M:%S"),now.strftime("%Y-%m-%d %H:%M:%S"),"当前日期"),
     ]
     if value.strip():
-        converted = parse_timestamp(value)
-        items.insert(0, result(converted.strftime("%Y-%m-%d %H:%M:%S"),converted.strftime("%Y-%m-%d %H:%M:%S"),'输入时间戳'))
+        try:
+            converted = parse_timestamp(value)
+        except ValueError:
+            # 未指定时区的日期按电脑本地时区转换，与时间戳转日期保持一致。
+            converted = dt.datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+            timestamp = int(converted.timestamp())
+            items.insert(0, result(timestamp, timestamp, "输入日期（本地时间）→ 秒级时间戳"))
+        else:
+            items.insert(0, result(converted.strftime("%Y-%m-%d %H:%M:%S"),converted.strftime("%Y-%m-%d %H:%M:%S"),'输入时间戳'))
     return items
 
 

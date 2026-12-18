@@ -3,13 +3,13 @@
   "name": "时间戳转换",
   "version": "1.0.0",
   "apiVersion": 1,
-  "description": "显示当前时间，并将输入的时间戳转换为日期时间",
+  "description": "显示当前时间，支持时间戳与日期时间互相转换",
   "entry": { "type": "js", "path": "main.js" },
   "workflows": [
     {
       "id": "timestamp-convert",
       "title": "时间戳转换",
-      "description": "当前时间戳、当前时间，或转换输入的时间戳",
+      "description": "当前时间戳、当前时间，或互相转换时间戳与日期时间",
       "keywords": ["timestamp", "时间戳", "时间"],
       "type": "action",
       "interactive": true,

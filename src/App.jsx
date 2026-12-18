@@ -1,14 +1,11 @@
 import "./app.css";
 import "./SearchResults.css";
-import React, {Suspense} from "react";
+import React, {Suspense, useCallback, useEffect, useRef, useState} from "react";
 import {flushSync} from "react-dom";
 import {LogicalPosition} from "@tauri-apps/api/window";
 import {PhysicalPosition, PhysicalSize} from "@tauri-apps/api/dpi";
-import {
-    getCurrentWebviewWindow
-} from "@tauri-apps/api/webviewWindow";
+import {getCurrentWebviewWindow} from "@tauri-apps/api/webviewWindow";
 import {getCurrentWebview} from "@tauri-apps/api/webview";
-import {useCallback, useEffect, useRef, useState} from "react";
 import {convertFileSrc, invoke} from "@tauri-apps/api/core";
 import {listen} from "@tauri-apps/api/event";
 import ScreenshotOverlay from "./panels/ScreenshotOverlay";
@@ -24,21 +21,16 @@ import ResultContextMenu from "./ResultContextMenu";
 import PluginView from "./PluginView";
 import ErrorBoundary from "./ErrorBoundary";
 import {useLocalStorage} from "react-use";
-import {
-    getMaterialFileIcon,
-    getMaterialFolderIcon,
-} from "file-extension-icon-js";
+import {getMaterialFileIcon, getMaterialFolderIcon,} from "file-extension-icon-js";
 import {
     calcComponent,
-    pluginsComponent,
-    // SubpageComponent,
-    // TemplateComponent,
-    webSearchComponent,
     calculateExpression,
-    modifyWindowSize,
     getWindowPosition,
-    loadCustomComponent,
     initAppHabitDB,
+    loadCustomComponent,
+    modifyWindowSize,
+    pluginsComponent,
+    webSearchComponent,
 } from "./appServices.jsx";
 
 const SubpageComponent = React.lazy(() =>
@@ -1129,7 +1121,7 @@ const App = () => {
                         result = [];
                     } else {
                         result = await schedulePluginExecution(`${plugin.id}:${workflow.id}`,
-                            () => runActivePluginWorkflow(activePluginWorkflow, workflow.skipEmptyInput ? inputValue : inputValue.trim()), isCurrent);
+                            () => runActivePluginWorkflow(activePluginWorkflow, inputValue), isCurrent);
                     }
                 } catch (error) {
                     result = [{
